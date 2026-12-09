@@ -75,6 +75,11 @@ const POSE_FRAMES = 12;
  *  a pixel while standing perfectly still, and that must still read as standing still. */
 const STILL = 0.02;
 
+/** No sprite whose collision box is narrower or shorter than this is skinned: a player drawn as a
+ *  dot or a speck is part of the game's design, and a 32px character in its place would only hide
+ *  it. The box, not the image: I Wanna Be The Dot draws its dot as one pixel of a 32x32 sprite. */
+const MIN_SIZE = 4;
+
 const install = function (mod: Mod, initial: HostSkin): void {
   let skin = initial;
   // No origin: whatever the game's sprite had is restored after the assign, so one set here would
@@ -124,6 +129,9 @@ const install = function (mod: Mod, initial: HostSkin): void {
       });
   });
 
+  const notDot = (target: string): string =>
+    `sprite_get_bbox_right(${target}) - sprite_get_bbox_left(${target}) + 1 >= ${MIN_SIZE}
+      && sprite_get_bbox_bottom(${target}) - sprite_get_bbox_top(${target}) + 1 >= ${MIN_SIZE}`;
   const notOurs = (target: string): string =>
     STATES.map((state) => `${target} != ${sprites[state].id}`).join(" && ");
   const ready = STATES.map((state) => `${sprites[state].id} >= 0`).join(" && ");
@@ -143,8 +151,20 @@ const install = function (mod: Mod, initial: HostSkin): void {
      source whole, origin included, so without this the character hangs from wherever this mod's
      sheet happened to. Rescaled rather than copied: the sheet's cells are 32px and the game's
      sprite may not be, and what the two agree on is where the feet are, not where the top of the
-     frame is. */
-  const swapTo = (state: State, target: string) => `
+     frame is.
+
+     `sprite_assign` also copies the collision masks, so the first swap of a sprite keeps its
+     original in a spare the Begin Step hands out as `mask_index` -- the character is only drawn,
+     the hitbox stays the game's. `masks` maps the sprite to its spare, and the spare to -1. */
+  const swapTo = (state: State, target: string, masks: string) => `
+              if (!ds_map_exists(${masks}, ${target})) {
+                skin_surf = surface_create(1, 1);
+                skin_spare = sprite_create_from_surface(skin_surf, 0, 0, 1, 1, false, false, 0, 0);
+                surface_free(skin_surf);
+                sprite_assign(skin_spare, ${target});
+                ds_map_add(${masks}, ${target}, skin_spare);
+                ds_map_add(${masks}, skin_spare, -1);
+              }
               skin_w = sprite_get_width(${target});
               skin_h = sprite_get_height(${target});
               skin_x = sprite_get_xoffset(${target});
@@ -161,10 +181,10 @@ const install = function (mod: Mod, initial: HostSkin): void {
               }`;
 
   /** The swap, dispatched on a pose held in `skin_pose` at runtime. */
-  const applyPoseTo = (target: string) =>
+  const applyPoseTo = (target: string, masks: string) =>
     STATES.map(
       (state, index) => `
-            if (skin_pose == ${index}) {${swapTo(state, target)}
+            if (skin_pose == ${index}) {${swapTo(state, target, masks)}
             }`,
     ).join("");
 
@@ -173,7 +193,8 @@ const install = function (mod: Mod, initial: HostSkin): void {
   const locals = `
         var skin_i, skin_gap, skin_name, skin_who, skin_at, skin_pose, skin_count,
             skin_w, skin_h, skin_x, skin_y, skin_nw, skin_nh,
-            skin_spr, skin_dx, skin_dy, skin_flip, skin_down, skin_found, skin_p, skin_taken;`;
+            skin_spr, skin_dx, skin_dy, skin_flip, skin_down, skin_found, skin_p, skin_taken,
+            skin_surf, skin_spare, skin_m;`;
 
   /* Who to watch, when the sprite names say nothing.
 
@@ -212,7 +233,8 @@ const install = function (mod: Mod, initial: HostSkin): void {
             skin_spr = sprite_index;
           }
           if (skin_pose >= 0 && skin_spr >= 0 && ${v.found}[skin_pose] == -1
-              && sprite_exists(skin_spr) && ${notOurs("skin_spr")}) {
+              && sprite_exists(skin_spr) && ${notOurs("skin_spr")}
+              && ${notDot("skin_spr")}) {
             if (skin_spr == ${v.cand}[skin_pose]) {
               ${v.streak}[skin_pose] += 1;
             } else {
@@ -232,7 +254,7 @@ const install = function (mod: Mod, initial: HostSkin): void {
               } else {
                 ${v.found}[skin_pose] = skin_spr;
                 skin_found = skin_spr;
-                ${applyPoseTo("skin_found")}
+                ${applyPoseTo("skin_found", v.masks!)}
                 ${send("learned", `string(skin_pose)`)}
               }
             }
@@ -242,7 +264,7 @@ const install = function (mod: Mod, initial: HostSkin): void {
 
   mod.resource.object.create({
     name: "skin",
-    vars: ["done", "cand", "streak", "found"],
+    vars: ["done", "cand", "streak", "found", "masks"],
     /* The player picked a different character and its pictures have landed. The name scan is
        re-armed, and anything the watcher already learned is re-assigned on the spot -- it does not
        need discovering twice, and `sprite_assign` copies, so last character's picture is sitting in
@@ -254,17 +276,35 @@ const install = function (mod: Mod, initial: HostSkin): void {
           if (${v.found}[skin_p] >= 0) {
             skin_pose = skin_p;
             skin_found = ${v.found}[skin_p];
-            ${applyPoseTo("skin_found")}
+            ${applyPoseTo("skin_found", v.masks)}
           }
         }`,
     },
     events: {
       create: ({ v }) => `${locals}
         ${v.done} = 0;
+        ${v.masks} = ds_map_create();
         for (skin_p = 0; skin_p < ${STATES.length}; skin_p += 1) {
           ${v.cand}[skin_p] = -1;
           ${v.streak}[skin_p] = 0;
           ${v.found}[skin_p] = -1;
+        }`,
+      /* Every instance whose hitbox came from a swapped sprite gets the spare holding the original:
+         a mask that was that sprite, or no mask (-1) while wearing it. A spare is put back to -1
+         first so the mask keeps following sprite_index. Begin Step, so a player created at room
+         start or a sprite swapped last End Step collides with the right mask on its first step.
+         shortcut: a game's own `mask_index = sprPlayerIdle` becomes "follow sprite_index", and a
+         sprite changed mid-step collides with the old mask for that step; upgrade if a game shows
+         either. */
+      beginStep: ({ v }) => `${locals}
+        if (ds_map_size(${v.masks}) > 0) {
+          skin_m = ${v.masks};
+          with (all) {
+            if (ds_map_exists(skin_m, mask_index)) mask_index = ds_map_find_value(skin_m, mask_index);
+            if (mask_index == -1 && ds_map_exists(skin_m, sprite_index)) {
+              mask_index = ds_map_find_value(skin_m, sprite_index);
+            }
+          }
         }`,
       /* Once, as soon as the pictures have arrived -- they are transferred while the game runs, so
          they are not there on the first frame. Re-armed by the Create above, which is what makes a
@@ -280,12 +320,14 @@ const install = function (mod: Mod, initial: HostSkin): void {
               skin_gap += 1;
             } else {
               skin_gap = 0;
-              if (${notOurs("skin_i")}) {
+              // A spare is skipped: sprite_assign copies the name too on some engines.
+              if (${notOurs("skin_i")} && !(ds_map_exists(${v.masks}, skin_i)
+                  && ds_map_find_value(${v.masks}, skin_i) == -1)) {
                 skin_name = string_lower(sprite_get_name(skin_i));
                 skin_who = string_pos("player", skin_name);
                 if (skin_who == 0) skin_who = string_pos("kid", skin_name);
-                if (skin_who > 0) {
-                  skin_pose = -1;${poseOf}${applyPoseTo("skin_i")}
+                if (skin_who > 0 && ${notDot("skin_i")}) {
+                  skin_pose = -1;${poseOf}${applyPoseTo("skin_i", v.masks)}
                   if (skin_pose >= 0) skin_count += 1;
                 }
               }
